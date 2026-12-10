@@ -38,73 +38,36 @@ func NewAuthorisationState(factory database.TxnRunnerFactory) *AuthorisationStat
 // GetTuples reads matching tuples. Paginated reads use ULID order and an
 // inclusive continuation ULID; unpaginated reads have no ordering guarantee.
 func (s *AuthorisationState) GetTuples(ctx context.Context, store string, filter internal.TupleFilter, from string, limit int) ([]internal.Tuple, error) {
-	var query strings.Builder
-	query.WriteString(selectTupleRows + "\nWHERE t.store_id = $M.store_id")
-	args := sqlair.M{"store_id": store}
-	key := filter.Key
-	for _, part := range [...]struct{ column, value string }{
-		{"object_type", key.ObjectType},
-		{"object_id", key.ObjectID},
-		{"relation", key.Relation},
-		{"user_object_type", key.Subject.ObjectType},
-		{"user_object_id", key.Subject.ObjectID},
-		{"user_relation", key.Subject.Relation},
-	} {
-		if part.value != "" {
-			query.WriteString("\nAND t.")
-			query.WriteString(part.column)
-			query.WriteString(" = $M.")
-			query.WriteString(part.column)
-			args[part.column] = part.value
-		}
-	}
-	inputs := []any{args}
-	if len(filter.Conditions) > 0 {
-		query.WriteString("\nAND t.condition_name IN ($tupleConditions[:])")
-		inputs = append(inputs, tupleConditions(filter.Conditions))
-	}
+	q := newTupleQuery(store)
+	q.whereKey(filter.Key)
+	q.whereConditions(filter.Conditions)
 	if from != "" {
-		query.WriteString("\nAND t.ulid >= $M.from_ulid")
-		args["from_ulid"] = from
+		q.and("t.ulid >= $M.from_ulid", "from_ulid", from)
 	}
 	if limit >= 0 || from != "" {
-		query.WriteString("\nORDER BY t.ulid")
+		q.orderBy("t.ulid")
 	}
 	if limit >= 0 {
-		query.WriteString("\nLIMIT $M.row_limit")
-		args["row_limit"] = limit
+		q.limit(limit)
 	}
-	stmt, err := s.Prepare(query.String(), append(inputs, tupleRow{})...)
-	if err != nil {
-		return nil, errors.Capture(err)
-	}
-	return s.readTupleRows(ctx, stmt, inputs...)
+	return s.runTupleQuery(ctx, q)
 }
 
 // GetTuple reads a tuple with an exact key and optional condition names. A
 // missing tuple is returned as nil.
 func (s *AuthorisationState) GetTuple(ctx context.Context, store string, filter internal.TupleFilter, userType string) (*internal.Tuple, error) {
-	query := selectTupleRows + `
-WHERE t.store_id = $M.store_id AND t.object_type = $M.object_type AND t.object_id = $M.object_id
-AND t.relation = $M.relation AND t.user_type = $M.user_type
-AND t.user_object_type = $M.user_object_type AND t.user_object_id = $M.user_object_id
-AND t.user_relation = $M.user_relation`
 	key := filter.Key
-	inputs := []any{sqlair.M{
-		"store_id": store, "object_type": key.ObjectType, "object_id": key.ObjectID,
-		"relation": key.Relation, "user_type": userType,
-		"user_object_type": key.Subject.ObjectType, "user_object_id": key.Subject.ObjectID,
-		"user_relation": key.Subject.Relation,
-	}}
-	if len(filter.Conditions) > 0 {
-		query += "\nAND t.condition_name IN ($tupleConditions[:])"
-		inputs = append(inputs, tupleConditions(filter.Conditions))
-	}
-	stmt, err := s.Prepare(query, append(inputs, tupleRow{})...)
-	if err != nil {
-		return nil, errors.Capture(err)
-	}
-	rows, err := s.readTupleRows(ctx, stmt, inputs...)
+	q := newTupleQuery(store)
+	q.and("t.object_type = $M.object_type", "object_type", key.ObjectType)
+	q.and("t.object_id = $M.object_id", "object_id", key.ObjectID)
+	q.and("t.relation = $M.relation", "relation", key.Relation)
+	q.and("t.user_type = $M.user_type", "user_type", userType)
+	q.and("t.user_object_type = $M.user_object_type", "user_object_type", key.Subject.ObjectType)
+	q.and("t.user_object_id = $M.user_object_id", "user_object_id", key.Subject.ObjectID)
+	q.and("t.user_relation = $M.user_relation", "user_relation", key.Subject.Relation)
+	q.whereConditions(filter.Conditions)
+
+	rows, err := s.runTupleQuery(ctx, q)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -114,55 +77,15 @@ AND t.user_relation = $M.user_relation`
 // GetUsersetTuples reads usersets and wildcards, optionally restricted by
 // subject type and relation or by subject type and wildcard ID.
 func (s *AuthorisationState) GetUsersetTuples(ctx context.Context, store string, filter internal.TupleFilter, usersets []internal.TupleSubject) ([]internal.Tuple, error) {
-	query := selectTupleRows + "\nWHERE t.store_id = $M.store_id AND t.user_type = 'userset'"
-	args := sqlair.M{"store_id": store}
 	key := filter.Key
-	if key.ObjectType != "" {
-		query += "\nAND t.object_type = $M.object_type"
-		args["object_type"] = key.ObjectType
-	}
-	if key.ObjectID != "" {
-		query += "\nAND t.object_id = $M.object_id"
-		args["object_id"] = key.ObjectID
-	}
-	if key.Relation != "" {
-		query += "\nAND t.relation = $M.relation"
-		args["relation"] = key.Relation
-	}
-	if len(usersets) > 0 {
-		alternatives := make([]string, 0, len(usersets))
-		for i, subject := range usersets {
-			idx := strconv.Itoa(i)
-			args["type"+idx] = subject.ObjectType
-			predicate := "(t.user_object_type = $M.type" + idx
-			if subject.ObjectID != "" {
-				predicate += " AND t.user_object_id = $M.id" + idx
-				args["id"+idx] = subject.ObjectID
-			} else {
-				predicate += " AND t.user_relation = $M.relation" + idx
-				args["relation"+idx] = subject.Relation
-			}
-			alternatives = append(alternatives, predicate+")")
-		}
-		query += "\nAND (" + strings.Join(alternatives, " OR ") + ")"
-	}
-	inputs := []any{args}
-	if len(filter.Conditions) > 0 {
-		query += "\nAND t.condition_name IN ($tupleConditions[:])"
-		inputs = append(inputs, tupleConditions(filter.Conditions))
-	}
-	// A variable number of userset predicates produces an unbounded number of
-	// query shapes, so use sqlair.Prepare instead of s.Prepare to avoid
-	// unbounded cache growth in StateBase.
-	prepare := s.Prepare
-	if len(usersets) > 0 {
-		prepare = sqlair.Prepare
-	}
-	stmt, err := prepare(query, append(inputs, tupleRow{})...)
-	if err != nil {
-		return nil, errors.Capture(err)
-	}
-	return s.readTupleRows(ctx, stmt, inputs...)
+	q := newTupleQuery(store)
+	q.andRaw("t.user_type = 'userset'")
+	q.andIfNonEmpty("object_type", key.ObjectType)
+	q.andIfNonEmpty("object_id", key.ObjectID)
+	q.andIfNonEmpty("relation", key.Relation)
+	q.whereUsersets(usersets)
+	q.whereConditions(filter.Conditions)
+	return s.runTupleQuery(ctx, q)
 }
 
 // GetTuplesBySubjects reads tuples for the given subjects, object type and
@@ -171,40 +94,22 @@ func (s *AuthorisationState) GetTuplesBySubjects(ctx context.Context, store, obj
 	if len(subjects) == 0 || (objectIDs != nil && len(objectIDs) == 0) {
 		return nil, ctx.Err()
 	}
-	query := selectTupleRows + `
-WHERE t.store_id = $M.store_id AND t.object_type = $M.object_type AND t.relation = $M.relation`
-	args := sqlair.M{"store_id": store, "object_type": objectType, "relation": relation}
-	alternatives := make([]string, 0, len(subjects))
-	for i, subject := range subjects {
-		idx := strconv.Itoa(i)
-		args["type"+idx] = subject.ObjectType
-		args["id"+idx] = subject.ObjectID
-		predicate := "(t.user_object_type = $M.type" + idx + " AND t.user_object_id = $M.id" + idx
-		if subject.Relation != "" {
-			predicate += " AND t.user_relation = $M.relation" + idx
-			args["relation"+idx] = subject.Relation
-		}
-		alternatives = append(alternatives, predicate+")")
-	}
-	query += "\nAND (" + strings.Join(alternatives, " OR ") + ")"
-	inputs := []any{args}
-	if len(objectIDs) > 0 {
-		query += "\nAND t.object_id IN ($tupleObjectIDs[:])"
-		inputs = append(inputs, tupleObjectIDs(objectIDs))
-	}
-	if len(conditions) > 0 {
-		query += "\nAND t.condition_name IN ($tupleConditions[:])"
-		inputs = append(inputs, tupleConditions(conditions))
-	}
-	query += "\nORDER BY t.object_id"
-	// A variable number of subject predicates produces an unbounded number of
-	// query shapes, so use sqlair.Prepare instead of s.Prepare to avoid
-	// unbounded cache growth in StateBase.
-	stmt, err := sqlair.Prepare(query, append(inputs, tupleRow{})...)
+	q := newTupleQuery(store)
+	q.and("t.object_type = $M.object_type", "object_type", objectType)
+	q.and("t.relation = $M.relation", "relation", relation)
+	q.whereSubjects(subjects)
+	q.whereObjectIDs(objectIDs)
+	q.whereConditions(conditions)
+	q.orderBy("t.object_id")
+	return s.runTupleQuery(ctx, q)
+}
+
+func (s *AuthorisationState) runTupleQuery(ctx context.Context, q *tupleQuery) ([]internal.Tuple, error) {
+	stmt, err := q.prepare(s.Prepare)
 	if err != nil {
 		return nil, errors.Capture(err)
 	}
-	return s.readTupleRows(ctx, stmt, inputs...)
+	return s.readTupleRows(ctx, stmt, q.inputs...)
 }
 
 func (s *AuthorisationState) readTupleRows(ctx context.Context, stmt *sqlair.Statement, inputs ...any) ([]internal.Tuple, error) {
@@ -231,6 +136,131 @@ func (s *AuthorisationState) readTupleRows(ctx context.Context, stmt *sqlair.Sta
 		result[i] = row.toTuple()
 	}
 	return result, nil
+}
+
+// tupleQuery builds a SELECT query over openfga_tuple together with its SQLair
+// input arguments.
+type tupleQuery struct {
+	sql      strings.Builder
+	args     sqlair.M
+	inputs   []any
+	uncached bool
+}
+
+func newTupleQuery(store string) *tupleQuery {
+	args := sqlair.M{"store_id": store}
+	q := &tupleQuery{
+		args:   args,
+		inputs: []any{args},
+	}
+	q.sql.WriteString(selectTupleRows)
+	q.sql.WriteString("\nWHERE t.store_id = $M.store_id")
+	return q
+}
+
+func (q *tupleQuery) andRaw(predicate string) {
+	q.sql.WriteString("\nAND ")
+	q.sql.WriteString(predicate)
+}
+
+func (q *tupleQuery) and(predicate, argName string, value any) {
+	q.andRaw(predicate)
+	q.args[argName] = value
+}
+
+func (q *tupleQuery) andIfNonEmpty(column, value string) {
+	if value == "" {
+		return
+	}
+	q.and("t."+column+" = $M."+column, column, value)
+}
+
+func (q *tupleQuery) whereKey(key internal.TupleKey) {
+	q.andIfNonEmpty("object_type", key.ObjectType)
+	q.andIfNonEmpty("object_id", key.ObjectID)
+	q.andIfNonEmpty("relation", key.Relation)
+	q.andIfNonEmpty("user_object_type", key.Subject.ObjectType)
+	q.andIfNonEmpty("user_object_id", key.Subject.ObjectID)
+	q.andIfNonEmpty("user_relation", key.Subject.Relation)
+}
+
+func (q *tupleQuery) whereUsersets(usersets []internal.TupleSubject) {
+	if len(usersets) == 0 {
+		return
+	}
+	q.uncached = true
+	clauses := make([]string, 0, len(usersets))
+	for i, subject := range usersets {
+		idx := strconv.Itoa(i)
+		q.args["type"+idx] = subject.ObjectType
+		clause := "(t.user_object_type = $M.type" + idx
+		if subject.ObjectID != "" {
+			clause += " AND t.user_object_id = $M.id" + idx
+			q.args["id"+idx] = subject.ObjectID
+		} else {
+			clause += " AND t.user_relation = $M.relation" + idx
+			q.args["relation"+idx] = subject.Relation
+		}
+		clauses = append(clauses, clause+")")
+	}
+	q.andRaw("(" + strings.Join(clauses, " OR ") + ")")
+}
+
+func (q *tupleQuery) whereSubjects(subjects []internal.TupleSubject) {
+	if len(subjects) == 0 {
+		return
+	}
+	q.uncached = true
+	clauses := make([]string, 0, len(subjects))
+	for i, subject := range subjects {
+		idx := strconv.Itoa(i)
+		q.args["type"+idx] = subject.ObjectType
+		q.args["id"+idx] = subject.ObjectID
+		clause := "(t.user_object_type = $M.type" + idx + " AND t.user_object_id = $M.id" + idx
+		if subject.Relation != "" {
+			clause += " AND t.user_relation = $M.relation" + idx
+			q.args["relation"+idx] = subject.Relation
+		}
+		clauses = append(clauses, clause+")")
+	}
+	q.andRaw("(" + strings.Join(clauses, " OR ") + ")")
+}
+
+func (q *tupleQuery) whereObjectIDs(objectIDs []string) {
+	if len(objectIDs) == 0 {
+		return
+	}
+	q.andRaw("t.object_id IN ($tupleObjectIDs[:])")
+	q.inputs = append(q.inputs, tupleObjectIDs(objectIDs))
+}
+
+func (q *tupleQuery) whereConditions(conditions []string) {
+	if len(conditions) == 0 {
+		return
+	}
+	q.andRaw("t.condition_name IN ($tupleConditions[:])")
+	q.inputs = append(q.inputs, tupleConditions(conditions))
+}
+
+func (q *tupleQuery) orderBy(column string) {
+	q.sql.WriteString("\nORDER BY ")
+	q.sql.WriteString(column)
+}
+
+func (q *tupleQuery) limit(n int) {
+	q.sql.WriteString("\nLIMIT $M.row_limit")
+	q.args["row_limit"] = n
+}
+
+func (q *tupleQuery) prepare(cached func(string, ...any) (*sqlair.Statement, error)) (*sqlair.Statement, error) {
+	prepareFn := cached
+	if q.uncached {
+		// A variable number of userset or subject predicates produces an
+		// unbounded number of query shapes, so use sqlair.Prepare instead of
+		// StateBase.Prepare to avoid unbounded cache growth.
+		prepareFn = sqlair.Prepare
+	}
+	return prepareFn(q.sql.String(), append(q.inputs, tupleRow{})...)
 }
 
 type tupleRow struct {
