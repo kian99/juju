@@ -327,7 +327,7 @@ func (c *refreshCommand) SetFlags(f *gnuflag.FlagSet) {
 	f.StringVar(&c.SwitchURL, "switch", "", "Crossgrade to a different charm")
 	f.StringVar(&c.CharmPath, "path", "", "Refresh to a charm located at path")
 	f.StringVar(&c.Base, "base", "", "Select a different base than what is currently running.")
-	f.IntVar(&c.Revision, "revision", -1, "Explicit revision of current charm")
+	f.IntVar(&c.Revision, "revision", -1, "Explicit revision of current charm. This will implicitly change the resource revision to the one released with the specified charm revision. To override that use --resource")
 	f.Var(stringMap{&c.Resources}, "resource", "Resource to be uploaded to the controller")
 	f.Var(storageFlag{&c.Storage, nil}, "storage", "Charm storage constraints")
 	f.Var(&c.ConfigOptions, "config", "Either a path to yaml-formatted application config file or a key=value pair ")
@@ -481,6 +481,10 @@ func (c *refreshCommand) Run(ctx *cmd.Context) error {
 		}
 	}
 
+	if c.Revision > 0 {
+		ctx.Infof("Refreshing to charm revision %d - resources released alongside this revision will be used, unless overridden with --resource", c.Revision)
+	}
+
 	cfg := refresher.RefresherConfig{
 		ApplicationName: c.ApplicationName,
 		CharmURL:        oldURL,
@@ -544,7 +548,7 @@ func (c *refreshCommand) Run(ctx *cmd.Context) error {
 			return nil
 		}
 		if c.Channel.String() != oldCoreCharmOriginChannel.String() {
-			ctx.Infof("Note: all future refreshes will now use channel %q", oldCoreCharmOriginChannel.String())
+			ctx.Infof("Note: all future refreshes will now use channel %q", c.Channel.String())
 		}
 		if len(resourceIDs) > 0 {
 			ctx.Infof("resources to be upgraded")

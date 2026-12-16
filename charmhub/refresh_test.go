@@ -605,6 +605,70 @@ func (s *RefreshConfigSuite) TestInstallOneFromRevisionFail(c *gc.C) {
 	c.Assert(err, jc.Satisfies, errors.IsNotValid)
 }
 
+func (s *RefreshConfigSuite) TestInstallOneBuild(c *gc.C) {
+	revision := 1
+	channel := "latest/stable"
+	name := "foo"
+	config, err := InstallOne(name, &revision, &channel, RefreshBase{
+		Name:         "ubuntu",
+		Channel:      "20.04",
+		Architecture: arch.DefaultArchitecture,
+	})
+	c.Assert(err, jc.ErrorIsNil)
+
+	config = DefineInstanceKey(c, config, "foo-bar")
+
+	req, err := config.Build()
+	c.Assert(err, jc.ErrorIsNil)
+	c.Assert(req, gc.DeepEquals, transport.RefreshRequest{
+		Context: []transport.RefreshRequestContext{},
+		Actions: []transport.RefreshRequestAction{{
+			Action:      "install",
+			InstanceKey: "foo-bar",
+			Name:        &name,
+			Revision:    &revision,
+			Channel:     &channel,
+			Base: &transport.Base{
+				Name:         "ubuntu",
+				Channel:      "20.04",
+				Architecture: arch.DefaultArchitecture,
+			},
+		}},
+		Fields: expRefreshFields,
+	})
+}
+
+func (s *RefreshConfigSuite) TestInstallOneBuildRevisionWithoutChannel(c *gc.C) {
+	revision := 1
+	name := "foo"
+	config, err := InstallOne(name, &revision, nil, RefreshBase{
+		Name:         "ubuntu",
+		Channel:      "20.04",
+		Architecture: arch.DefaultArchitecture,
+	})
+	c.Assert(err, jc.ErrorIsNil)
+
+	config = DefineInstanceKey(c, config, "foo-bar")
+
+	req, err := config.Build()
+	c.Assert(err, jc.ErrorIsNil)
+	c.Assert(req, gc.DeepEquals, transport.RefreshRequest{
+		Context: []transport.RefreshRequestContext{},
+		Actions: []transport.RefreshRequestAction{{
+			Action:      "install",
+			InstanceKey: "foo-bar",
+			Name:        &name,
+			Revision:    &revision,
+			Base: &transport.Base{
+				Name:         "ubuntu",
+				Channel:      "20.04",
+				Architecture: arch.DefaultArchitecture,
+			},
+		}},
+		Fields: expRefreshFields,
+	})
+}
+
 func (s *RefreshConfigSuite) TestInstallOneBuildRevisionResources(c *gc.C) {
 	// Tests InstallOne by revision with specific resources.
 	revision := 1
@@ -774,6 +838,68 @@ func (s *RefreshConfigSuite) TestDownloadOneFromRevisionBuild(c *gc.C) {
 		}},
 		Fields: expRefreshFields,
 	})
+}
+
+func (s *RefreshConfigSuite) TestDownloadOneBuild(c *gc.C) {
+	revision := 4
+	channel := "latest/stable"
+	name := "foo"
+	base := &RefreshBase{
+		Name:         "ubuntu",
+		Channel:      "20.04",
+		Architecture: arch.DefaultArchitecture,
+	}
+	config, err := DownloadOne(name, &revision, &channel, base)
+	c.Assert(err, jc.ErrorIsNil)
+
+	config = DefineInstanceKey(c, config, "foo-bar")
+	request, err := config.Build()
+	c.Assert(err, jc.ErrorIsNil)
+	c.Assert(request.Actions[0].Action, gc.Equals, "download")
+	c.Assert(request.Actions[0].Name, gc.DeepEquals, &name)
+	c.Assert(request.Actions[0].Revision, gc.DeepEquals, &revision)
+	c.Assert(request.Actions[0].Channel, gc.DeepEquals, &channel)
+	c.Assert(request.Actions[0].Base, gc.NotNil)
+}
+
+func (s *RefreshConfigSuite) TestDownloadOneByIDBuild(c *gc.C) {
+	revision := 4
+	channel := "latest/stable"
+	id := "foo"
+	base := &RefreshBase{
+		Name:         "ubuntu",
+		Channel:      "20.04",
+		Architecture: arch.DefaultArchitecture,
+	}
+	config, err := DownloadOneByID(id, &revision, &channel, base)
+	c.Assert(err, jc.ErrorIsNil)
+
+	config = DefineInstanceKey(c, config, "foo-bar")
+	request, err := config.Build()
+	c.Assert(err, jc.ErrorIsNil)
+	c.Assert(request.Actions[0].Action, gc.Equals, "download")
+	c.Assert(request.Actions[0].ID, gc.DeepEquals, &id)
+	c.Assert(request.Actions[0].Revision, gc.DeepEquals, &revision)
+	c.Assert(request.Actions[0].Channel, gc.DeepEquals, &channel)
+	c.Assert(request.Actions[0].Base, gc.NotNil)
+}
+
+func (s *RefreshConfigSuite) TestDownloadOneRevisionOnlyBuild(c *gc.C) {
+	revision := 4
+	config, err := DownloadOne("foo", &revision, nil, nil)
+	c.Assert(err, jc.ErrorIsNil)
+
+	config = DefineInstanceKey(c, config, "foo-bar")
+	request, err := config.Build()
+	c.Assert(err, jc.ErrorIsNil)
+	c.Assert(request.Actions[0].Action, gc.Equals, "download")
+	c.Assert(request.Actions[0].Revision, gc.DeepEquals, &revision)
+	c.Assert(request.Actions[0].Base, gc.IsNil)
+}
+
+func (s *RefreshConfigSuite) TestDownloadOneByIDEmptyID(c *gc.C) {
+	_, err := DownloadOneByID("", nil, nil, nil)
+	c.Assert(err, gc.ErrorMatches, `empty id not valid`)
 }
 
 func (s *RefreshConfigSuite) TestDownloadOneFromRevisionFail(c *gc.C) {

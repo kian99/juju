@@ -226,6 +226,15 @@ func (s *charmHubRepositorySuite) TestResolveForDeployWithRevisionSuccess(c *gc.
 
 	c.Assert(obtainedData.URL, jc.DeepEquals, expected)
 	c.Assert(obtainedData.EssentialMetadata.ResolvedOrigin, jc.DeepEquals, expectedOrigin)
+	c.Check(obtainedData.Resources, gc.DeepEquals, map[string]charmresource.Resource{
+		"wal-e": {
+			Meta:        charmresource.Meta{Name: "wal-e", Type: 1, Path: "wal-e.snap", Description: "WAL-E Snap Package"},
+			Origin:      charmresource.OriginStore,
+			Revision:    5,
+			Fingerprint: fp(c),
+			Size:        0,
+		},
+	})
 }
 
 func (s *charmHubRepositorySuite) TestResolveForDeploySuccessChooseBase(c *gc.C) {
@@ -567,6 +576,35 @@ func (s *charmHubRepositorySuite) TestResolveResourcesFromStoreNoRevision(c *gc.
 	}})
 }
 
+// TestResolveResourcesFromStoreNoRevision_CharmRevisionSpecified tests the
+// same thing as TestResolveResourcesFromStoreNoRevision but specifies a charm
+// revision, i.e. verifies that a resource passed to ResolveResources with no
+// revision will be resolved to the latest revision of the resource for the
+// specified charm revision.
+func (s *charmHubRepositorySuite) TestResolveResourcesFromStoreNoRevision_CharmRevisionSpecified(c *gc.C) {
+	defer s.setupMocks(c).Finish()
+	s.expectRefreshWithRevisionAndChannel(7, true)
+
+	id := charmID()
+	revision := 16
+	id.Origin.Revision = &revision
+
+	result, err := s.newClient().ResolveResources([]charmresource.Resource{{
+		Meta:     charmresource.Meta{Name: "wal-e", Type: 1, Path: "wal-e.snap", Description: "WAL-E Snap Package"},
+		Origin:   charmresource.OriginStore,
+		Revision: -1,
+		Size:     0,
+	}}, id)
+	c.Assert(err, jc.ErrorIsNil)
+	c.Assert(result, gc.DeepEquals, []charmresource.Resource{{
+		Meta:        charmresource.Meta{Name: "wal-e", Type: 1, Path: "wal-e.snap", Description: "WAL-E Snap Package"},
+		Origin:      charmresource.OriginStore,
+		Revision:    7,
+		Fingerprint: fp(c),
+		Size:        0,
+	}})
+}
+
 func (s *charmHubRepositorySuite) TestResolveResourcesNoMatchingRevision(c *gc.C) {
 	defer s.setupMocks(c).Finish()
 	s.expectRefresh(true)
@@ -764,9 +802,15 @@ func (s *charmHubRepositorySuite) expectCharmRefreshInstallOneFromChannelFullBas
 }
 
 func (s *charmHubRepositorySuite) expectCharmRefreshInstallOneByRevisionResources(c *gc.C) {
-	cfg, err := charmhub.InstallOneFromRevision("wordpress", 16)
+	revision := 16
+	channel := "latest/stable"
+	cfg, err := charmhub.InstallOne("wordpress", &revision, &channel, charmhub.RefreshBase{
+		Architecture: arch.DefaultArchitecture,
+		Name:         "ubuntu",
+		Channel:      "20.04",
+	})
 	c.Assert(err, jc.ErrorIsNil)
-	s.expectCharmRefresh(c, cfg)
+	s.expectCharmRefreshFullWithResources(c, cfg)
 }
 
 func (s *charmHubRepositorySuite) expectCharmRefreshFullWithResources(c *gc.C, cfg charmhub.RefreshConfig) {
@@ -853,13 +897,35 @@ func (s *charmHubRepositorySuite) expectRefreshWithRevision(rev int, id bool) {
 			Result:           "download",
 		},
 	}
-	s.client.EXPECT().Refresh(gomock.Any(), charmhubConfigMatcher{id: id}).Return(resp, nil)
+	s.client.EXPECT().Refresh(gomock.Any(), charmhubConfigMatcher{requireID: id}).Return(resp, nil)
+}
+
+func (s *charmHubRepositorySuite) expectRefreshWithRevisionAndChannel(rev int, id bool) {
+	resp := []transport.RefreshResponse{{
+		Entity: transport.RefreshEntity{
+			CreatedAt: time.Date(2020, 7, 7, 9, 39, 44, 132000000, time.UTC),
+			Download:  transport.Download{HashSHA256: "c97e1efc5367d2fdcfdf29f4a2243b13765cc9cbdfad19627a29ac903c01ae63", Size: 5487460, URL: "https://api.staging.charmhub.io/api/v1/charms/download/jmeJLrjWpJX9OglKSeUHCwgyaCNuoQjD_208.charm"},
+			ID:        "jmeJLrjWpJX9OglKSeUHCwgyaCNuoQjD",
+			Name:      "ubuntu",
+			Resources: []transport.ResourceRevision{resourceRevision(rev)},
+			Revision:  19,
+			Summary:   "PostgreSQL object-relational SQL database (supported version)",
+			Version:   "208",
+		},
+		EffectiveChannel: "latest/stable",
+		Error:            (*transport.APIError)(nil),
+		Name:             "postgresql",
+		Result:           "download",
+	}}
+	s.client.EXPECT().Refresh(gomock.Any(), charmhubConfigMatcher{requireID: id, requireRevision: true, requireChannel: true}).Return(resp, nil)
 }
 
 // charmhubConfigMatcher matches only the charm IDs and revisions of a
 // charmhub.RefreshMany config.
 type charmhubConfigMatcher struct {
-	id bool
+	requireID       bool
+	requireRevision bool
+	requireChannel  bool
 }
 
 func (m charmhubConfigMatcher) Matches(x interface{}) bool {
@@ -871,17 +937,33 @@ func (m charmhubConfigMatcher) Matches(x interface{}) bool {
 	if err != nil {
 		return false
 	}
-	if m.id && h.Actions[0].ID != nil && *h.Actions[0].ID == "meshuggah" {
-		return true
+	if len(h.Actions) == 0 {
+		return false
 	}
-	if !m.id && h.Actions[0].Name != nil && *h.Actions[0].Name == "ubuntu" {
-		return true
+	action := h.Actions[0]
+	if action.Action != "download" {
+		return false
 	}
-	return false
+	matchID := action.ID != nil && *action.ID == "meshuggah"
+	matchName := action.Name != nil && *action.Name == "ubuntu"
+	if m.requireID {
+		if !matchID {
+			return false
+		}
+	} else if !matchName {
+		return false
+	}
+	if m.requireRevision && action.Revision == nil {
+		return false
+	}
+	if m.requireChannel && action.Channel == nil {
+		return false
+	}
+	return true
 }
 
 func (m charmhubConfigMatcher) String() string {
-	if m.id {
+	if m.requireID {
 		return "match id"
 	}
 	return "match name"
@@ -1060,6 +1142,48 @@ func (refreshConfigSuite) TestRefreshByRevision(c *gc.C) {
 			InstanceKey: instanceKey,
 			Name:        &name,
 			Revision:    &revision,
+			Base: &transport.Base{
+				Name:         "ubuntu",
+				Channel:      "20.04",
+				Architecture: "amd64",
+			},
+		}},
+		Context: []transport.RefreshRequestContext{},
+		Fields:  expRefreshFields,
+	})
+}
+
+func (refreshConfigSuite) TestRefreshByChannelAndRevision(c *gc.C) {
+	revision := 1
+	name := "wordpress"
+	platform := corecharm.MustParsePlatform("amd64/ubuntu/focal")
+	channel := corecharm.MustParseChannel("latest/stable").Normalize()
+	origin := corecharm.Origin{
+		Platform: platform,
+		Revision: &revision,
+		Channel:  &channel,
+	}
+
+	cfg, err := refreshConfig(name, origin)
+	c.Assert(err, jc.ErrorIsNil)
+
+	ch := channel.String()
+	instanceKey := charmhub.ExtractConfigInstanceKey(cfg)
+
+	build, err := cfg.Build()
+	c.Assert(err, jc.ErrorIsNil)
+	c.Assert(build, gc.DeepEquals, transport.RefreshRequest{
+		Actions: []transport.RefreshRequestAction{{
+			Action:      "install",
+			InstanceKey: instanceKey,
+			Name:        &name,
+			Channel:     &ch,
+			Revision:    &revision,
+			Base: &transport.Base{
+				Name:         "ubuntu",
+				Channel:      "20.04",
+				Architecture: "amd64",
+			},
 		}},
 		Context: []transport.RefreshRequestContext{},
 		Fields:  expRefreshFields,

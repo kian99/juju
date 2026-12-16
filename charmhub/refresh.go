@@ -256,6 +256,82 @@ func InstallOneFromRevision(name string, revision int) (RefreshConfig, error) {
 	}, nil
 }
 
+// InstallOne creates a request config for installing one charm with the
+// supplied channel, revision, and base.
+func InstallOne(name string, revision *int, channel *string, base RefreshBase) (RefreshConfig, error) {
+	if name == "" {
+		return nil, logAndReturnError(errors.NotValidf("empty name"))
+	}
+	if err := validateBase(base); err != nil {
+		return nil, logAndReturnError(err)
+	}
+	uuid, err := utils.NewUUID()
+	if err != nil {
+		return nil, logAndReturnError(err)
+	}
+	return executeOne{
+		action:      installAction,
+		instanceKey: uuid.String(),
+		Name:        name,
+		Revision:    revision,
+		Channel:     channel,
+		Base:        &base,
+		fields:      requiredRefreshFields,
+	}, nil
+}
+
+// DownloadOne creates a request config for downloading one charm. A revision,
+// channel, and base may be supplied independently.
+func DownloadOne(name string, revision *int, channel *string, base *RefreshBase) (RefreshConfig, error) {
+	if name == "" {
+		return nil, logAndReturnError(errors.NotValidf("empty name"))
+	}
+	if base != nil {
+		if err := validateBase(*base); err != nil {
+			return nil, logAndReturnError(err)
+		}
+	}
+	uuid, err := utils.NewUUID()
+	if err != nil {
+		return nil, logAndReturnError(err)
+	}
+	return executeOne{
+		action:      downloadAction,
+		instanceKey: uuid.String(),
+		Name:        name,
+		Revision:    revision,
+		Channel:     channel,
+		Base:        base,
+		fields:      requiredRefreshFields,
+	}, nil
+}
+
+// DownloadOneByID creates a request config for downloading one charm by ID. A
+// revision, channel, and base may be supplied independently.
+func DownloadOneByID(id string, revision *int, channel *string, base *RefreshBase) (RefreshConfig, error) {
+	if id == "" {
+		return nil, logAndReturnError(errors.NotValidf("empty id"))
+	}
+	if base != nil {
+		if err := validateBase(*base); err != nil {
+			return nil, logAndReturnError(err)
+		}
+	}
+	uuid, err := utils.NewUUID()
+	if err != nil {
+		return nil, logAndReturnError(err)
+	}
+	return executeOne{
+		action:      downloadAction,
+		instanceKey: uuid.String(),
+		ID:          id,
+		Revision:    revision,
+		Channel:     channel,
+		Base:        base,
+		fields:      requiredRefreshFields,
+	}, nil
+}
+
 // AddResource adds resource revision data to a executeOne config.
 // Used for install by revision.
 func AddResource(config RefreshConfig, name string, revision int) (RefreshConfig, bool) {
@@ -308,7 +384,7 @@ func InstallOneFromChannel(name string, channel string, base RefreshBase) (Refre
 		instanceKey: uuid.String(),
 		Name:        name,
 		Channel:     &channel,
-		Base:        base,
+		Base:        &base,
 		fields:      requiredRefreshFields,
 	}, nil
 }
@@ -369,7 +445,7 @@ func DownloadOneFromChannel(id string, channel string, base RefreshBase) (Refres
 		instanceKey: uuid.String(),
 		ID:          id,
 		Channel:     &channel,
-		Base:        base,
+		Base:        &base,
 		fields:      requiredRefreshFields,
 	}, nil
 }
@@ -392,7 +468,7 @@ func DownloadOneFromChannelByName(name string, channel string, base RefreshBase)
 		instanceKey: uuid.String(),
 		Name:        name,
 		Channel:     &channel,
-		Base:        base,
+		Base:        &base,
 		fields:      requiredRefreshFields,
 	}, nil
 }

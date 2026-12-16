@@ -120,16 +120,18 @@ run_refresh_revision() {
 
 	ensure "${model_name}" "${file}"
 
-	juju deploy juju-qa-test --revision 22 --channel stable --series focal
+	# Revision 22 is in 2.0/stable
+	juju deploy juju-qa-test --revision 22 --channel 2.0/stable --series focal
 	wait_for "juju-qa-test" "$(idle_condition "juju-qa-test")"
 
 	# refresh to a revision not at the tip of the stable channel
-	juju refresh juju-qa-test --revision 23
+	# Revision 23 is in 2.0/edge
+	juju refresh juju-qa-test --revision 23 --channel 2.0/edge
 	wait_for "juju-qa-test" "$(charm_rev "juju-qa-test" "23")"
-	wait_for "juju-qa-test" "$(charm_channel "juju-qa-test" "latest/stable")"
+	wait_for "juju-qa-test" "$(charm_channel "juju-qa-test" "2.0/edge")"
 	wait_for "juju-qa-test" "$(idle_condition "juju-qa-test")"
 
-	# do a generic refresh, should pick up revision from latest stable
+	# do a generic refresh, should pick up revision from 2.0/edge
 	OUT=$(juju refresh juju-qa-test 2>&1 || true)
 	# shellcheck disable=SC2059
 	printf "${OUT}\n"
@@ -138,7 +140,7 @@ run_refresh_revision() {
 	revision=$(echo "${OUT}" | awk 'BEGIN{FS=","} {print $2}' | awk 'BEGIN{FS=" "} {print $2}')
 
 	wait_for "juju-qa-test" "$(charm_rev "juju-qa-test" "${revision}")"
-	wait_for "juju-qa-test" "$(charm_channel "juju-qa-test" "latest/stable")"
+	wait_for "juju-qa-test" "$(charm_channel "juju-qa-test" "2.0/edge")"
 	wait_for "juju-qa-test" "$(idle_condition "juju-qa-test")"
 
 	destroy_model "${model_name}"

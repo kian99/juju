@@ -7,20 +7,45 @@ run_deploy_revision() {
 	ensure "${model_name}" "${file}"
 
 	# revision 23 is in channel 2.0/edge
-	juju deploy juju-qa-test --revision 23 --channel 2.0/stable
+	juju deploy juju-qa-test --revision 23 --channel 2.0/edge
 	wait_for "juju-qa-test" "$(charm_rev "juju-qa-test" 23)"
 
 	# check resource revision per channel specified.
-	got=$(juju resources juju-qa-test --format json | yq '.resources[0] | .["revision"] == "1"')
+	got=$(juju resources juju-qa-test --format json | yq '.resources[0] | .["revision"] == "3"')
 	check_contains "${got}" "true"
 
 	wait_for "juju-qa-test" "$(idle_condition "juju-qa-test")"
 
 	juju config juju-qa-test foo-file=true
-	wait_for "resource line one: testing one." "$(workload_status juju-qa-test 0).message"
+	wait_for "resource line one: testing one plus one." "$(workload_status juju-qa-test 0).message"
 
 	# check resource revision again per channel specified.
-	juju resources juju-qa-test --format json | yq '.resources[0] | .[ "revision"] == "1"'
+	juju resources juju-qa-test --format json | yq '.resources[0] | .[ "revision"] == "3"'
+
+	destroy_model "${model_name}"
+}
+
+# Verify when deploying a charm with a specific revision that the resource
+# revision deployed is consistent with the charm revision that was released
+# into the channel. This test could break if the charm revision is
+# re-released into the channel with a different resource revision but this
+# is not conventionally done.
+run_deploy_revision_uses_consistent_resource() {
+	echo
+
+	model_name="test-deploy-revision-uses-consistent-resource"
+	file="${TEST_DIR}/${model_name}.log"
+
+	ensure "${model_name}" "${file}"
+
+	juju deploy juju-qa-test --revision 31 --channel 2.0/candidate
+	wait_for "juju-qa-test" "$(charm_rev "juju-qa-test" 31)"
+
+	# Check resource revision per channel specified.
+	# The latest resource revision released into channel 2.0/candidate is 3,
+	# here we expect 2 as that was the resource revision released with charm revision 31.
+	got=$(juju resources juju-qa-test --format json | yq '.resources[0] | .["revision"] == "2"')
+	check_contains "${got}" "true"
 
 	destroy_model "${model_name}"
 }
@@ -34,7 +59,7 @@ run_deploy_revision_resource() {
 	ensure "${model_name}" "${file}"
 
 	# revision 23 is in channel 2.0/edge
-	juju deploy juju-qa-test --revision 23 --channel 2.0/stable --resource foo-file=4
+	juju deploy juju-qa-test --revision 23 --channel 2.0/edge --resource foo-file=4
 	wait_for "juju-qa-test" "$(charm_rev "juju-qa-test" 23)"
 
 	# check resource revision as specified in command.
@@ -76,7 +101,7 @@ run_deploy_revision_refresh() {
 	ensure "${model_name}" "${file}"
 
 	# revision 23 is in channel 2.0/edge
-	juju deploy juju-qa-test --revision 23 --channel latest/edge
+	juju deploy juju-qa-test --revision 23 --channel 2.0/edge
 	wait_for "juju-qa-test" "$(charm_rev "juju-qa-test" 23)"
 
 	# NOTE:
@@ -88,7 +113,7 @@ run_deploy_revision_refresh() {
 		# Ensure that refresh gets the revision from the channel
 		# listed at deploy.
 		# revision 15 is in channel latest/edge
-		OUT=$(juju refresh juju-qa-test 2>&1 || true)
+		OUT=$(juju refresh juju-qa-test --channel latest/edge 2>&1 || true)
 		if echo "${OUT}" | grep -E -q "Added"; then
 			break
 		fi
@@ -120,6 +145,7 @@ test_deploy_revision() {
 		cd .. || exit
 
 		run "run_deploy_revision"
+		run "run_deploy_revision_uses_consistent_resource"
 		run "run_deploy_revision_fail"
 		run "run_deploy_revision_refresh"
 		run "run_deploy_revision_resource"

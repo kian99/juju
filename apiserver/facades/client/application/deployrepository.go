@@ -5,6 +5,7 @@ package application
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 
@@ -165,14 +166,33 @@ func (api *DeployFromRepositoryAPI) DeployFromRepository(arg params.DeployFromRe
 func (v *deployFromRepositoryValidator) resolveResources(
 	curl *charm.URL,
 	origin corecharm.Origin,
+	defaultRepositoryResources map[string]resource.Resource,
 	deployResArg map[string]string,
 	resMeta map[string]resource.Meta,
 ) ([]resource.Resource, []*params.PendingResourceUpload, error) {
 	var pendingUploadIDs []*params.PendingResourceUpload
-	var resources []resource.Resource
+	// resourcesNeedingResolution contains resources that cannot be satisfied
+	// directly from the resolved charm revision. This includes:
+	//   - explicit CLI overrides, either as a revision or a local file
+	//   - resources missing from defaultRepositoryResources
+	var resourcesNeedingResolution []resource.Resource
+	// resolvedResourcesByName holds the final resource choice keyed by name so
+	// we can merge defaults and overrides, then emit results in stable order.
+	resolvedResourcesByName := make(map[string]resource.Resource, len(resMeta))
 
-	for name, meta := range resMeta {
-		r := resource.Resource{
+	// Preserve a deterministic output order for callers and tests.
+	resourceNames := make([]string, 0, len(resMeta))
+	for name := range resMeta {
+		resourceNames = append(resourceNames, name)
+	}
+	sort.Strings(resourceNames)
+
+	// Walk the charm metadata and decide, per resource, whether we can reuse the
+	// resolved charm revision's co-released resource, or whether we need the
+	// repository to resolve an explicit override.
+	for _, name := range resourceNames {
+		meta := resMeta[name]
+		resourceToResolve := resource.Resource{
 			Meta:     meta,
 			Origin:   resource.OriginStore,
 			Revision: -1,
@@ -181,31 +201,63 @@ func (v *deployFromRepositoryValidator) resolveResources(
 		if ok {
 			// resource flag is used on the cli, either a resource revision, or a filename
 			if providedRev, err := strconv.Atoi(deployValue); err == nil {
-				// a resource revision is provided
-				r.Revision = providedRev
-				resources = append(resources, r)
-				continue
+				// a specific store revision is requested by the client
+				resourceToResolve.Revision = providedRev
+			} else {
+				// a file is coming from the client
+				resourceToResolve.Origin = resource.OriginUpload
+
+				// add a PendingResourceUpload for this resource to be uploaded by the client
+				pendingUploadIDs = append(pendingUploadIDs, &params.PendingResourceUpload{
+					Name:     meta.Name,
+					Type:     meta.Type.String(),
+					Filename: deployValue,
+				})
 			}
-			// a file is coming from the client
-			r.Origin = resource.OriginUpload
-
-			// add a PendingResourceUpload for this resource to be uploaded by the client
-			pendingUploadIDs = append(pendingUploadIDs, &params.PendingResourceUpload{
-				Name:     meta.Name,
-				Type:     meta.Type.String(),
-				Filename: deployValue,
-			})
+			resourcesNeedingResolution = append(resourcesNeedingResolution, resourceToResolve)
+			continue
 		}
-		resources = append(resources, r)
+
+		if res, ok := defaultRepositoryResources[name]; ok {
+			// ResolveForDeploy already gave us the co-released resource for the
+			// resolved charm revision, so reuse it directly.
+			resolvedResourcesByName[name] = res
+			continue
+		}
+
+		// No explicit override and no co-released resource available: ask the
+		// repository to determine the best matching resource revision.
+		resourcesNeedingResolution = append(resourcesNeedingResolution, resourceToResolve)
 	}
 
-	repo, err := v.getCharmRepository(origin.Source)
-	if err != nil {
-		return nil, nil, errors.Trace(err)
+	if len(resourcesNeedingResolution) > 0 {
+		// Resolve any outstanding resource selections against the repository.
+		repo, err := v.getCharmRepository(origin.Source)
+		if err != nil {
+			return nil, nil, errors.Trace(err)
+		}
+		resolvedResources, resolveErr := repo.ResolveResources(resourcesNeedingResolution, corecharm.CharmID{URL: curl, Origin: origin})
+		if resolveErr != nil {
+			return nil, nil, resolveErr
+		}
+		for _, res := range resolvedResources {
+			resolvedResourcesByName[res.Name] = res
+		}
 	}
-	resolvedResources, resolveErr := repo.ResolveResources(resources, corecharm.CharmID{URL: curl, Origin: origin})
 
-	return resolvedResources, pendingUploadIDs, resolveErr
+	if len(resourceNames) == 0 {
+		return nil, pendingUploadIDs, nil
+	}
+
+	result := make([]resource.Resource, 0, len(resourceNames))
+	for _, name := range resourceNames {
+		res, ok := resolvedResourcesByName[name]
+		if !ok {
+			continue
+		}
+		result = append(result, res)
+	}
+	return result, pendingUploadIDs, nil
 }
 
 // addPendingResource adds a pending resource doc for all resources to be
@@ -349,7 +401,7 @@ func (v *deployFromRepositoryValidator) validate(arg params.DeployFromRepository
 
 	// get the charm data to validate against, either a previously deployed
 	// charm or the essential metadata from a charm to be async downloaded.
-	charmURL, resolvedOrigin, resolvedCharm, getCharmErr := v.getCharm(arg)
+	charmResult, getCharmErr := v.getCharm(arg)
 	if getCharmErr != nil {
 		errs = append(errs, getCharmErr)
 		// return any errors here, there is no need to continue with
@@ -358,15 +410,15 @@ func (v *deployFromRepositoryValidator) validate(arg params.DeployFromRepository
 	}
 
 	// Various checks of the resolved charm against the arg provided.
-	dt, rcErrs := v.resolvedCharmValidation(resolvedCharm, arg)
+	dt, rcErrs := v.resolvedCharmValidation(charmResult.Charm, arg)
 	if len(rcErrs) > 0 {
 		errs = append(errs, rcErrs...)
 	}
 
-	dt.charmURL = charmURL
+	dt.charmURL = charmResult.CharmURL
 	dt.dryRun = arg.DryRun
 	dt.force = arg.Force
-	dt.origin = resolvedOrigin
+	dt.origin = charmResult.Origin
 	dt.placement = arg.Placement
 	dt.storage = arg.Storage
 	if len(arg.EndpointBindings) > 0 {
@@ -378,7 +430,9 @@ func (v *deployFromRepositoryValidator) validate(arg params.DeployFromRepository
 		}
 	}
 	// resolve and validate resources
-	resources, pendingResourceUploads, resolveResErr := v.resolveResources(dt.charmURL, dt.origin, dt.resources, resolvedCharm.Meta().Resources)
+	resources, pendingResourceUploads, resolveResErr := v.resolveResources(
+		dt.charmURL, dt.origin, charmResult.RepositoryResources, dt.resources, charmResult.Charm.Meta().Resources,
+	)
 	if resolveResErr != nil {
 		errs = append(errs, resolveResErr)
 	}
@@ -760,9 +814,12 @@ func (v *deployFromRepositoryValidator) resolveCharm(curl *charm.URL, requestedO
 		return corecharm.ResolvedDataForDeploy{}, errors.Trace(err)
 	}
 
-	// TODO (hml) 2023-05-16
-	// Use resource data found in resolvedData as part of ResolveResource.
-	// Will require a new method on the repo.
+	// ResolveForDeploy returns the resources co-released with the resolved
+	// charm revision in resolvedData.Resources. These are threaded through
+	// charmResult.RepositoryResources into resolveResources, where they are
+	// used directly when the caller supplies no resource overrides — avoiding
+	// a separate ResolveResources call and ensuring the resource revisions
+	// match the charm revision rather than the channel tip.
 	resolvedData, resolveErr := repo.ResolveForDeploy(corecharm.CharmID{URL: curl, Origin: requestedOrigin})
 	if charm.IsUnsupportedSeriesError(resolveErr) {
 		if !force {
@@ -848,12 +905,21 @@ func (v *deployFromRepositoryValidator) resolveCharm(curl *charm.URL, requestedO
 	return resolvedData, nil
 }
 
+type charmResult struct {
+	CharmURL *charm.URL
+	Origin   corecharm.Origin
+	Charm    charm.Charm
+	// RepositoryResources is a map of resource name to resource.Resource
+	// for all resources defined in the charm's metadata.
+	RepositoryResources map[string]resource.Resource
+}
+
 // getCharm returns the charm being deployed. Either it already has been
 // used once, and we get the data from state. Or we get the essential metadata.
-func (v *deployFromRepositoryValidator) getCharm(arg params.DeployFromRepositoryArg) (*charm.URL, corecharm.Origin, charm.Charm, error) {
+func (v *deployFromRepositoryValidator) getCharm(arg params.DeployFromRepositoryArg) (charmResult, error) {
 	initialCurl, requestedOrigin, usedModelDefaultBase, err := v.createOrigin(arg)
 	if err != nil {
-		return nil, corecharm.Origin{}, nil, errors.Trace(err)
+		return charmResult{}, errors.Trace(err)
 	}
 	deployRepoLogger.Tracef("from createOrigin: %s, %s", initialCurl, pretty.Sprint(requestedOrigin))
 
@@ -862,17 +928,17 @@ func (v *deployFromRepositoryValidator) getCharm(arg params.DeployFromRepository
 	// be populated once the charm gets downloaded.
 	resolvedData, err := v.resolveCharm(initialCurl, requestedOrigin, arg.Force, usedModelDefaultBase, arg.Cons)
 	if err != nil {
-		return nil, corecharm.Origin{}, nil, err
+		return charmResult{}, err
 	}
 	resolvedOrigin := resolvedData.EssentialMetadata.ResolvedOrigin
 	deployRepoLogger.Tracef("from resolveCharm: %s, %s", resolvedData.URL, pretty.Sprint(resolvedOrigin))
 	if resolvedOrigin.Type != "charm" {
-		return nil, corecharm.Origin{}, nil, errors.BadRequestf("%q is not a charm", arg.CharmName)
+		return charmResult{}, errors.BadRequestf("%q is not a charm", arg.CharmName)
 	}
 
 	resolvedCharm := corecharm.NewCharmInfoAdapter(resolvedData.EssentialMetadata)
 	if resolvedCharm.Meta().Name == bootstrap.ControllerCharmName {
-		return nil, corecharm.Origin{}, nil, errors.NotSupportedf("manual deploy of the controller charm")
+		return charmResult{}, errors.NotSupportedf("manual deploy of the controller charm")
 	}
 
 	// Check if a charm doc already exists for this charm URL. If so, the
@@ -882,16 +948,26 @@ func (v *deployFromRepositoryValidator) getCharm(arg params.DeployFromRepository
 	// channels.
 	deployedCharm, err := v.state.Charm(resolvedData.URL.String())
 	if err != nil && !errors.Is(err, errors.NotFound) {
-		return nil, corecharm.Origin{}, nil, errors.Trace(err)
+		return charmResult{}, errors.Trace(err)
 	} else if err == nil {
-		return resolvedData.URL, resolvedOrigin, deployedCharm, nil
+		return charmResult{
+			CharmURL:            resolvedData.URL,
+			Origin:              resolvedOrigin,
+			Charm:               deployedCharm,
+			RepositoryResources: resolvedData.Resources,
+		}, nil
 	}
 
 	// This charm needs to be downloaded, remove the ID and Hash to
 	// allow it to happen.
 	resolvedOrigin.ID = ""
 	resolvedOrigin.Hash = ""
-	return resolvedData.URL, resolvedOrigin, resolvedCharm, nil
+	return charmResult{
+		CharmURL:            resolvedData.URL,
+		Origin:              resolvedOrigin,
+		Charm:               resolvedCharm,
+		RepositoryResources: resolvedData.Resources,
+	}, nil
 }
 
 func (v *deployFromRepositoryValidator) appCharmSettings(appName string, trust bool, chCfg *charm.Config, configYAML string) (*config.Config, charm.Settings, error) {

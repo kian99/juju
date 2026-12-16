@@ -59,7 +59,6 @@ func (s *validatorSuite) TestValidateSuccess(c *gc.C) {
 	charmID := corecharm.CharmID{URL: curl, Origin: origin}
 	resolvedData := getResolvedData(resultURL, resolvedOrigin)
 	s.repo.EXPECT().ResolveForDeploy(charmID).Return(resolvedData, nil)
-	s.repo.EXPECT().ResolveResources(nil, corecharm.CharmID{URL: resultURL, Origin: resolvedOrigin}).Return(nil, nil)
 	s.model.EXPECT().UUID().Return("")
 
 	// getCharm
@@ -144,7 +143,6 @@ func (s *validatorSuite) testValidateAttachStorage(c *gc.C, argStorage []string,
 	charmID := corecharm.CharmID{URL: curl, Origin: origin}
 	resolvedData := getResolvedData(resultURL, resolvedOrigin)
 	s.repo.EXPECT().ResolveForDeploy(charmID).Return(resolvedData, nil)
-	s.repo.EXPECT().ResolveResources(nil, corecharm.CharmID{URL: resultURL, Origin: resolvedOrigin}).Return(nil, nil)
 	s.model.EXPECT().UUID().Return("")
 	// getCharm
 	s.state.EXPECT().ModelConstraints().Return(constraints.Value{Arch: strptr("arm64")}, nil)
@@ -193,7 +191,6 @@ func (s *validatorSuite) TestValidatePlacementSuccess(c *gc.C) {
 	charmID := corecharm.CharmID{URL: curl, Origin: origin}
 	resolvedData := getResolvedData(resultURL, resolvedOrigin)
 	s.repo.EXPECT().ResolveForDeploy(charmID).Return(resolvedData, nil)
-	s.repo.EXPECT().ResolveResources(nil, corecharm.CharmID{URL: resultURL, Origin: resolvedOrigin}).Return(nil, nil)
 	s.model.EXPECT().UUID().Return("")
 
 	// Placement
@@ -247,7 +244,6 @@ func (s *validatorSuite) TestValidateEndpointBindingSuccess(c *gc.C) {
 	charmID := corecharm.CharmID{URL: curl, Origin: origin}
 	resolvedData := getResolvedData(resultURL, resolvedOrigin)
 	s.repo.EXPECT().ResolveForDeploy(charmID).Return(resolvedData, nil)
-	s.repo.EXPECT().ResolveResources(nil, corecharm.CharmID{URL: resultURL, Origin: resolvedOrigin}).Return(nil, nil)
 	s.model.EXPECT().UUID().Return("")
 
 	// state bindings
@@ -294,7 +290,6 @@ func (s *validatorSuite) TestValidateEndpointBindingFail(c *gc.C) {
 	charmID := corecharm.CharmID{URL: curl, Origin: origin}
 	resolvedData := getResolvedData(resultURL, resolvedOrigin)
 	s.repo.EXPECT().ResolveForDeploy(charmID).Return(resolvedData, nil)
-	s.repo.EXPECT().ResolveResources(nil, corecharm.CharmID{URL: resultURL, Origin: resolvedOrigin}).Return(nil, nil)
 	s.model.EXPECT().UUID().Return("")
 
 	// state bindings
@@ -561,11 +556,12 @@ func (s *validatorSuite) TestGetCharm(c *gc.C) {
 	arg := params.DeployFromRepositoryArg{
 		CharmName: "testcharm",
 	}
-	obtainedURL, obtainedOrigin, obtainedCharm, err := s.getValidator().getCharm(arg)
+	obtained, err := s.getValidator().getCharm(arg)
 	c.Assert(err, jc.ErrorIsNil)
-	c.Assert(obtainedOrigin, gc.DeepEquals, resolvedOrigin)
-	c.Assert(obtainedCharm, gc.DeepEquals, corecharm.NewCharmInfoAdapter(resolvedData.EssentialMetadata))
-	c.Assert(obtainedURL, gc.DeepEquals, resultURL)
+	c.Assert(obtained.Origin, gc.DeepEquals, resolvedOrigin)
+	c.Assert(obtained.Charm, gc.DeepEquals, corecharm.NewCharmInfoAdapter(resolvedData.EssentialMetadata))
+	c.Assert(obtained.CharmURL, gc.DeepEquals, resultURL)
+	c.Assert(obtained.RepositoryResources, gc.DeepEquals, resolvedData.Resources)
 }
 
 func (s *validatorSuite) TestGetCharmAlreadyDeployed(c *gc.C) {
@@ -597,12 +593,13 @@ func (s *validatorSuite) TestGetCharmAlreadyDeployed(c *gc.C) {
 	arg := params.DeployFromRepositoryArg{
 		CharmName: "testcharm",
 	}
-	obtainedURL, obtainedOrigin, obtainedCharm, err := s.getValidator().getCharm(arg)
+	obtained, err := s.getValidator().getCharm(arg)
 
 	c.Assert(err, jc.ErrorIsNil)
-	c.Assert(obtainedOrigin, gc.DeepEquals, resolvedOrigin)
-	c.Assert(obtainedCharm, gc.NotNil)
-	c.Assert(obtainedURL, gc.DeepEquals, resultURL)
+	c.Assert(obtained.Origin, gc.DeepEquals, resolvedOrigin)
+	c.Assert(obtained.Charm, gc.NotNil)
+	c.Assert(obtained.CharmURL, gc.DeepEquals, resultURL)
+	c.Assert(obtained.RepositoryResources, gc.DeepEquals, resolvedData.Resources)
 }
 
 func (s *validatorSuite) TestGetCharmFindsBundle(c *gc.C) {
@@ -630,7 +627,7 @@ func (s *validatorSuite) TestGetCharmFindsBundle(c *gc.C) {
 	arg := params.DeployFromRepositoryArg{
 		CharmName: "testcharm",
 	}
-	_, _, _, err := s.getValidator().getCharm(arg)
+	_, err := s.getValidator().getCharm(arg)
 	c.Assert(errors.Is(err, errors.BadRequest), jc.IsTrue)
 }
 
@@ -661,7 +658,7 @@ func (s *validatorSuite) TestGetCharmNoJujuControllerCharm(c *gc.C) {
 	arg := params.DeployFromRepositoryArg{
 		CharmName: "testcharm",
 	}
-	_, _, _, err := s.getValidator().getCharm(arg)
+	_, err := s.getValidator().getCharm(arg)
 	c.Assert(errors.Is(err, errors.NotSupported), jc.IsTrue, gc.Commentf("%+v", err))
 }
 
@@ -946,7 +943,7 @@ func (s *validatorSuite) TestResolveResourcesSuccess(c *gc.C) {
 	}
 	// Resource 1 : file upload from client
 	meta1 := resource.Meta{
-		Name:        "foo-resource",
+		Name:        "foo-file",
 		Type:        resource.TypeFile,
 		Path:        "foo.txt",
 		Description: "bar",
@@ -958,7 +955,7 @@ func (s *validatorSuite) TestResolveResourcesSuccess(c *gc.C) {
 	}
 	// Resource 2 : store resource with --resource <revision> flag
 	meta2 := resource.Meta{
-		Name:        "foo-resource2",
+		Name:        "foo-file2",
 		Type:        resource.TypeFile,
 		Path:        "foo.txt",
 		Description: "bar",
@@ -971,7 +968,7 @@ func (s *validatorSuite) TestResolveResourcesSuccess(c *gc.C) {
 	// Resource 3 : store resource without the --resource flag
 	// (revision is reported by the store)
 	meta3 := resource.Meta{
-		Name:        "foo-resource3",
+		Name:        "store-file-res",
 		Type:        resource.TypeFile,
 		Path:        "foo.txt",
 		Description: "bar",
@@ -991,19 +988,92 @@ func (s *validatorSuite) TestResolveResourcesSuccess(c *gc.C) {
 		Revision: 4,
 	}
 	resResult := []resource.Resource{res, res2, r4}
-	// First one of below is the file upload for Resource 1, the second is the revision for Resource 2e
+	// First one of below is the file upload for Resource 1, the second is the revision for Resource 2
 	deployResArg := map[string]string{"foo-file": "bar", "foo-file2": "3"}
 
 	s.repo.EXPECT().ResolveResources(resolveResourcesArgsMatcher{c: c, expected: &resArgs}, corecharm.CharmID{URL: curl, Origin: origin}).Return(resResult, nil)
-	resources, pendingResourceUploads, resolveResErr := s.getValidator().resolveResources(curl, origin, deployResArg, resMeta)
+	resources, pendingResourceUploads, resolveResErr := s.getValidator().resolveResources(curl, origin, nil, deployResArg, resMeta)
 	pendUp := &params.PendingResourceUpload{
-		Name:     "foo-resource",
+		Name:     "foo-file",
 		Type:     "file",
 		Filename: "bar",
 	}
 	c.Assert(resolveResErr, jc.ErrorIsNil)
 	c.Assert(resources, gc.DeepEquals, resResult)
 	c.Assert(pendingResourceUploads, gc.DeepEquals, []*params.PendingResourceUpload{pendUp})
+}
+
+func (s *validatorSuite) TestResolveResourcesUsesDefaultRepoResources(c *gc.C) {
+	defer s.setupMocks(c).Finish()
+
+	resMeta := map[string]resource.Meta{
+		"resource1": {Name: "resource1"},
+		"resource2": {Name: "resource2"},
+	}
+	defaultRepositoryResources := map[string]resource.Resource{
+		"resource1": {Meta: resource.Meta{Name: "resource1"}, Origin: resource.OriginStore, Revision: 2},
+		"resource2": {Meta: resource.Meta{Name: "resource2"}, Origin: resource.OriginStore, Revision: 3},
+	}
+	expectedResult := []resource.Resource{
+		{Meta: resource.Meta{Name: "resource1"}, Origin: resource.OriginStore, Revision: 2},
+		{Meta: resource.Meta{Name: "resource2"}, Origin: resource.OriginStore, Revision: 3},
+	}
+	curl := charm.MustParseURL("ch:ubuntu-0")
+	origin := corecharm.Origin{Source: corecharm.CharmHub}
+
+	result, resourcesToUpload, err := s.getValidator().resolveResources(
+		curl,
+		origin,
+		defaultRepositoryResources,
+		map[string]string{},
+		resMeta,
+	)
+	c.Assert(err, jc.ErrorIsNil)
+	c.Check(result, gc.DeepEquals, expectedResult)
+	c.Check(resourcesToUpload, gc.IsNil)
+}
+
+func (s *validatorSuite) TestResolveResourcesAllowsOverrides(c *gc.C) {
+	defer s.setupMocks(c).Finish()
+
+	resMeta := map[string]resource.Meta{
+		"resource1": {Name: "resource1", Type: resource.TypeFile},
+		"resource2": {Name: "resource2", Type: resource.TypeFile},
+	}
+	defaultRepositoryResources := map[string]resource.Resource{
+		"resource1": {Meta: resource.Meta{Name: "resource1"}, Origin: resource.OriginStore, Revision: 2},
+		"resource2": {Meta: resource.Meta{Name: "resource2"}, Origin: resource.OriginStore, Revision: 3},
+	}
+	deployResArg := map[string]string{
+		"resource1": "5",
+	}
+	mockRepoExpectedInput := []resource.Resource{
+		{Meta: resource.Meta{Name: "resource1", Type: resource.TypeFile}, Origin: resource.OriginStore, Revision: 5},
+	}
+	mockRepoResult := []resource.Resource{
+		{Meta: resource.Meta{Name: "resource1"}, Origin: resource.OriginStore, Revision: 5},
+	}
+	expectedResult := []resource.Resource{
+		{Meta: resource.Meta{Name: "resource1"}, Origin: resource.OriginStore, Revision: 5},
+		{Meta: resource.Meta{Name: "resource2"}, Origin: resource.OriginStore, Revision: 3},
+	}
+	curl := charm.MustParseURL("ch:ubuntu-0")
+	origin := corecharm.Origin{Source: corecharm.CharmHub}
+	s.repo.EXPECT().ResolveResources(
+		resolveResourcesArgsMatcher{c: c, expected: &mockRepoExpectedInput},
+		corecharm.CharmID{URL: curl, Origin: origin},
+	).Return(mockRepoResult, nil)
+
+	result, resourcesToUpload, err := s.getValidator().resolveResources(
+		curl,
+		origin,
+		defaultRepositoryResources,
+		deployResArg,
+		resMeta,
+	)
+	c.Assert(err, jc.ErrorIsNil)
+	c.Check(result, gc.DeepEquals, expectedResult)
+	c.Check(resourcesToUpload, gc.IsNil)
 }
 
 func (s *validatorSuite) TestCaasDeployFromRepositoryValidator(c *gc.C) {
@@ -1027,7 +1097,6 @@ func (s *validatorSuite) TestCaasDeployFromRepositoryValidator(c *gc.C) {
 	charmID := corecharm.CharmID{URL: curl, Origin: origin}
 	resolvedData := getResolvedData(resultURL, resolvedOrigin)
 	s.repo.EXPECT().ResolveForDeploy(charmID).Return(resolvedData, nil)
-	s.repo.EXPECT().ResolveResources(nil, corecharm.CharmID{URL: resultURL, Origin: resolvedOrigin}).Return(nil, nil)
 	s.state.EXPECT().Charm(gomock.Any()).Return(nil, errors.NotFoundf("charm"))
 	s.state.EXPECT().ModelConstraints().Return(constraints.Value{
 		Arch: strptr("arm64"),
